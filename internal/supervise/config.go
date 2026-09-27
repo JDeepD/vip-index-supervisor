@@ -76,8 +76,24 @@ type Config struct {
 	VerifyAttempts   int
 	VerifyDelay      time.Duration
 	IgnoreLock       bool
+	// SharedIndexer says other indexers — a second CLI, a dashboard sync, a
+	// cron job — may run against this environment. It switches recovery to
+	// proof-based mode: a remote record that still reports indexing blocks the
+	// retry, because it might belong to somebody else.
+	//
+	// Off by default, which is the normal deployment: this supervisor owns the
+	// only indexer. ElasticPress routinely leaves its own sync record behind
+	// when a worker is killed (an OOM near the PHP memory ceiling is the common
+	// case), and that leftover makes `wp vip-search index` refuse to start with
+	// "An index is already occurring". Treating that as somebody else's work
+	// abandons runs that only needed a restart, which is the whole job.
+	SharedIndexer bool
 	// AggressiveRecovery explicitly accepts the risk of clearing an apparently
-	// frozen CLI sync whose remote process cannot be proven dead. Off by default.
+	// frozen CLI sync whose remote process cannot be proven dead. It only has an
+	// effect on SharedIndexer runs, since a sole indexer already clears its own
+	// leftovers. It is deliberately not a validation error: saved runs written
+	// before SharedIndexer existed carry it, and their history must stay
+	// readable.
 	AggressiveRecovery bool
 }
 

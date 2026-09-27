@@ -83,7 +83,10 @@ func (f *fakeSearch) LastResult() vipsearch.RunResult {
 
 func testSupervisor(t *testing.T) *Supervisor {
 	t.Helper()
-	s := New(Config{StateDir: t.TempDir(), Indexables: []string{"post"}})
+	// Shared-environment recovery is the cautious path, and most of these
+	// tests exist to pin its refusals down. Sole-indexer runs — the default —
+	// are covered in sole_indexer_test.go.
+	s := New(Config{StateDir: t.TempDir(), Indexables: []string{"post"}, SharedIndexer: true})
 	s.client = &fakeSearch{rows: []vipsearch.IndexVersion{{Number: 1, Active: true, Documents: 1000}, {Number: 2, Documents: 1000}}, statuses: []*vipsearch.IndexingStatus{{Indexing: false}}}
 	s.wait = func(ctx context.Context, _ time.Duration) bool { return ctx.Err() == nil && !s.stopRequested() }
 	s.beginPhase(0)

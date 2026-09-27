@@ -116,9 +116,10 @@ the peak value; it is display-only and does not change retry behavior.
 
 The options step has an **Advanced ▸** screen for the rare overrides: a forced
 resume object ID, a custom state directory, the stall timeout, and ignoring
-the state-dir lock. It also offers **Aggressive stale-lock recovery**, off by
-default; read the safety limits under [Failure handling](#failure-handling)
-before enabling it. Attempt logs older than 14 days are pruned automatically
+the state-dir lock. It also offers **Other indexers share this environment**,
+off by default, and **Aggressive stale-lock recovery**, which only applies once
+the environment is declared shared; read the safety limits under
+[Failure handling](#failure-handling) before enabling either. Attempt logs older than 14 days are pruned automatically
 at the start of each run.
 
 The first screen picks how WordPress is reached:
@@ -382,39 +383,58 @@ use an explicit resume ID only after verifying its target/version/filter.
 
 ## Failure handling
 
+The supervisor assumes it owns the only indexer on the environment. That is what
+makes a leftover lock attributable, and it is the default; the shared-environment
+table further down describes the cautious alternative.
+
 | situation                                   | response                                            |
 |---------------------------------------------|-----------------------------------------------------|
-| first retryable failure, including a lock refusal | read status twice, 30s apart; inspect available counters, last-object ID, and worker identity before any retry |
-| status unknown, or an active worker changes | stop without further cleanup; investigate before resuming |
-| status idle but the attempt reported a lock | recheck version/status, run delete-transient, verify idle again, then retry |
-| unchanged active CLI state                  | default: stop without clearing; explicit aggressive mode permits guarded cleanup (see below) |
-| five recovery cycles without indexing progress | stop; a successful deletion alone does not reset this limit |
-| process died, progress was made             | diagnose remote state, resume the same checkpoint/version when idle, reset backoff and recovery budget |
-| process died, no progress and no lock error | diagnose before retry; exponential backoff, abort after 5 fruitless attempts |
+| `Error: An index is already occurring`      | debris from the attempt that just ended: run `delete-transient`, escalate to `ep_index_meta` and its caches if the record survives, then retry from the checkpoint. It is never counted as a failed attempt |
+| platform still reports an index in progress | same — the only indexer is the child we just lost, so the record is cleared and the retry goes ahead |
+| indexing status or version list unreadable  | log it and retry anyway; a CLI hiccup is not evidence about a version or a worker |
+| repeated lock refusals                      | retry every time, with the backoff doubling up to its maximum so `delete-transient` is not hammered |
+| process died, progress was made             | clear leftovers, resume the same checkpoint/version, reset backoff |
+| process died, no progress and no lock error | clear leftovers, retry with exponential backoff, abort after 5 fruitless attempts |
 | no output for 10 minutes                    | probe remote progress before stopping the local process tree; do not erase remote sync metadata |
 | bad flag, unknown post type, expired auth   | abort immediately — retrying cannot help            |
 | wall-clock budget reached                   | stop at a checkpoint so a re-run resumes            |
 | new version failed verification             | old index stays active; pin kept for manual review  |
 | second ctrl+c                               | skip the grace period and force-kill the tree       |
 
+Cancellation, non-retryable errors, and ambiguous setup failures do not enter
+automatic cleanup. Nothing above weakens the limits that really do stop a run:
+a non-retryable error (bad flag, unknown post type, expired auth), five
+consecutive attempts with no progress, the retry ceiling, the wall-clock budget,
+and ctrl+c all still end it.
+
+### Shared environments
+
+Turning on **Advanced ▸ → Other indexers share this environment** says a
+dashboard sync, a cron job, or a second CLI may also index this target. Retries
+then become proof-based, because a record that reports indexing might belong to
+somebody else:
+
+| situation                                   | response                                            |
+|---------------------------------------------|-----------------------------------------------------|
+| first retryable failure, including a lock refusal | read status twice, 30s apart; inspect available counters, last-object ID, and worker identity before any retry |
+| status unknown, or an active worker changes | stop without further cleanup; investigate before resuming |
+| status idle but the attempt reported a lock | recheck version/status, run delete-transient, verify idle again, then retry |
+| unchanged active CLI state                  | stop without clearing; explicit aggressive mode permits guarded cleanup (see below) |
+| five recovery cycles without indexing progress | stop; a successful deletion alone does not reset this limit |
+
 The 30-second window is an observation interval, not a total recovery timeout:
-CLI reads, cleanup commands, and retry backoff take additional time. Retryable
-failures are checked from the first failure, not only after repeated lock
-errors. Cancellation, non-retryable errors, and ambiguous setup failures do not
-enter automatic cleanup.
+CLI reads, cleanup commands, and retry backoff take additional time. In this
+mode a local VIP-CLI exit or unchanged status for 30 seconds is not proof that
+its remote worker has stopped. If diagnosis leaves a lock in place, confirm that
+no indexer is running before using **unlock**, then **resume the same version**;
+a lock alone is not a reason to rebuild with `--setup`.
 
-**Conservative recovery is the default.** A local VIP-CLI exit or unchanged
-status for 30 seconds is not proof that its remote worker has stopped. If
-diagnosis leaves a lock in place,
-confirm that no indexer is running before using **unlock**, then **resume the
-same version**; a lock alone is not a reason to rebuild with `--setup`.
-
-For unattended runs where you control all indexers on the target, **Advanced ▸
-→ Aggressive stale-lock recovery** explicitly accepts the risk of clearing a
-live but quiet worker's state. Production-looking VIP targets require typed
-confirmation; this mode cannot be combined with ignoring the local state lock.
-That lock only coordinates supervisors using the same local state directory,
-not remote workers or other machines.
+For unattended shared-target runs where you nevertheless control all indexers,
+**Advanced ▸ → Aggressive stale-lock recovery** explicitly accepts the risk of
+clearing a live but quiet worker's state. Production-looking VIP targets require
+typed confirmation; this mode cannot be combined with ignoring the local state
+lock. That lock only coordinates supervisors using the same local state
+directory, not remote workers or other machines.
 
 In aggressive mode, unchanged active **CLI** status must have usable counters
 and no conflicting scope. Recovery first runs `delete-transient` and checks
@@ -425,13 +445,14 @@ fresh version/status guard; a new worker, movement, unknown state, or command
 failure stops further cleanup. Already-absent option/transient warnings do not
 prevent cache cleanup. Once idle is observed, remaining cleanup is skipped.
 
-Every retry also rechecks the selected version and idle status **after** its
-backoff. Unresolved recovery is capped at five consecutive cycles. Only actual
-checkpoint advancement (or increasing processed counts when no IDs are
-available) resets that budget—not deletion acknowledgements or replaying a
-checkpoint boundary. These checks reduce races; they cannot atomically prove
-remote ownership or guarantee overnight completion. They do not prevent PHP
-memory exhaustion or implement memory-based worker rotation.
+Every shared-environment retry also rechecks the selected version and idle
+status **after** its backoff. Unresolved recovery is capped at five consecutive
+cycles. Only actual checkpoint advancement (or increasing processed counts when
+no IDs are available) resets that budget—not deletion acknowledgements or
+replaying a checkpoint boundary. These checks reduce races; they cannot
+atomically prove remote ownership or guarantee overnight completion. Neither
+mode prevents PHP memory exhaustion or implements memory-based worker rotation;
+the sole-indexer default simply restarts after one instead of giving up.
 
 Unrelated PHP/ACF warnings and stack traces are retained in attempt logs but
 do not count as progress, completion, locks, or authorization failures. JSON
@@ -474,6 +495,11 @@ final-alert ordering, settings persistence, UI configuration, and run outcomes.
 Recovery tests cover exact-scope resume, completed-phase skipping, active or
 unknown workers, changed versions/pins, corrupt or superseded history, runtime
 revalidation, interrupted registration, and clock rollback.
+Sole-indexer tests cover retrying through a lock refusal and a persistent
+in-progress record, unreadable status and version lists, backoff escalation
+across refusals, and that fatal errors, stop requests, the no-progress limit and
+the retry ceiling still end a run.
+
 Automatic lock-recovery tests cover 30-second observations, five-cycle limits,
 real versus replayed progress, opt-in risk warnings, malformed counters,
 per-command cleanup guards, late workers, and cancellation during status reads.

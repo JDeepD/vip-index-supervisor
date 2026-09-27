@@ -364,6 +364,7 @@ const (
 	advStateDir
 	advStallTimeout
 	advIgnoreLock
+	advSharedIndexer
 	advAggressiveRecovery
 )
 
@@ -383,6 +384,7 @@ func newAdvancedScreen(sess *session) *advancedScreen {
 			{label: "Stall timeout (e.g. 10m)", kind: kindText,
 				text: textIfDuration(sess.stallTimeout), placeholder: "default: 10m"},
 			{label: "Ignore the state-dir lock", kind: kindToggle, on: sess.ignoreLock},
+			{label: "Other indexers share this environment", kind: kindToggle, on: sess.sharedIndexer},
 			{label: "Aggressive stale-lock recovery", kind: kindToggle, on: sess.aggressiveRecovery},
 		},
 		actions: []string{"Done ✓"},
@@ -411,6 +413,11 @@ func (s *advancedScreen) apply() bool {
 	if s.form.fields[advAggressiveRecovery].on && s.form.fields[advIgnoreLock].on {
 		s.errText = "aggressive recovery requires the state-directory lock"
 		s.form.FocusField(advIgnoreLock)
+		return false
+	}
+	if s.form.fields[advAggressiveRecovery].on && !s.form.fields[advSharedIndexer].on {
+		s.errText = "aggressive recovery only applies to a shared environment — a sole indexer already clears its own leftovers"
+		s.form.FocusField(advSharedIndexer)
 		return false
 	}
 	resumeText := strings.TrimSpace(s.form.fields[advResumeFrom].text)
@@ -444,6 +451,7 @@ func (s *advancedScreen) apply() bool {
 	s.sess.stateDir = strings.TrimSpace(s.form.fields[advStateDir].text)
 	s.sess.stallTimeout = stall
 	s.sess.ignoreLock = s.form.fields[advIgnoreLock].on
+	s.sess.sharedIndexer = s.form.fields[advSharedIndexer].on
 	s.sess.aggressiveRecovery = s.form.fields[advAggressiveRecovery].on
 	return true
 }
@@ -453,6 +461,9 @@ func (s *advancedScreen) View() string {
 	b.WriteString(styleHeading.Render("Advanced options") + "\n")
 	b.WriteString(styleDim.Render("Defaults are right for almost every run; change these only on purpose.") + "\n\n")
 	b.WriteString(s.form.View())
+	if s.form.fields[advSharedIndexer].on {
+		b.WriteString("\n" + styleWarn.Render("Sharing the environment makes retries CAUTIOUS: a platform that still reports\nindexing blocks the retry instead of being cleared, so a killed worker's leftover\nsync record can end the run. Leave this off unless a dashboard, cron job or\nsecond CLI really does index this environment.") + "\n")
+	}
 	if s.form.fields[advAggressiveRecovery].on {
 		b.WriteString("\n" + styleWarn.Render("Aggressive recovery may clear a LIVE worker's state after 30s without movement.\nUse only when you accept that risk and control all indexers on this target.") + "\n")
 	}

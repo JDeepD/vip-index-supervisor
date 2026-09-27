@@ -33,6 +33,7 @@ type session struct {
 	stateDir           string
 	stallTimeout       time.Duration
 	ignoreLock         bool
+	sharedIndexer      bool
 	aggressiveRecovery bool
 }
 
@@ -70,6 +71,7 @@ func (s *session) config() supervise.Config {
 		StateDir:           s.stateDir,
 		StallTimeout:       s.stallTimeout,
 		IgnoreLock:         s.ignoreLock,
+		SharedIndexer:      s.sharedIndexer,
 		AggressiveRecovery: s.aggressiveRecovery,
 		Notifications:      s.notifications,
 	}

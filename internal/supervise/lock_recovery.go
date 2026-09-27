@@ -26,10 +26,28 @@ const (
 
 var errRecoveryAlreadyIdle = errors.New("sync became idle during cleanup")
 
+// soleIndexer reports whether this supervisor is the only thing indexing this
+// environment, which is the default. It is what makes a leftover "an index is
+// already occurring" attributable: the only process that could have left it is
+// the attempt we just lost.
+func (s *Supervisor) soleIndexer() bool { return !s.cfg.SharedIndexer }
+
 // cycles survives successful deletes and failed retries. Only confirmed
 // indexing progress in runPhase resets it; five crash/recovery episodes that
 // each advance the checkpoint must not be mistaken for one stuck lock.
+//
+// The budget belongs to shared environments, where giving up is the safe
+// answer. A sole indexer has nothing to defer to, so it cleans up as best it
+// can and always retries: the loop is bounded by MaxRetries, NoProgressAbort
+// and MaxDuration, not by how confused the platform's sync record is.
 func (s *Supervisor) recoverForRetry(ctx context.Context, indexable string, version int, lockReported bool, cycles *int) bool {
+	if s.soleIndexer() {
+		if ctx.Err() != nil || s.stopRequested() {
+			return false
+		}
+		s.recoverSole(ctx, indexable, lockReported)
+		return ctx.Err() == nil && !s.stopRequested()
+	}
 	for ctx.Err() == nil && !s.stopRequested() {
 		if *cycles >= maxRecoveryCycles {
 			s.blockRecovery(indexable, "five recovery cycles without indexing progress; the cause is unresolved. Inspect attempt logs and remote workers before resuming")
@@ -46,6 +64,55 @@ func (s *Supervisor) recoverForRetry(ctx context.Context, indexable string, vers
 		}
 	}
 	return false
+}
+
+// recoverSole clears the debris of the attempt that just ended so the next one
+// can start. Nothing here is allowed to abandon the run: every signal it looks
+// at — a lock refusal, a sync record still marked in-progress, a status read
+// that failed outright — can only have come from this supervisor's own child,
+// and none of them survives a restart of the indexer. Failures are logged and
+// the retry goes ahead regardless; `wp vip-search index` refusing again is
+// cheap, and it is the loop's own budgets that decide when to stop.
+func (s *Supervisor) recoverSole(ctx context.Context, indexable string, lockReported bool) {
+	st := s.recoveryStatus(ctx)
+	switch {
+	case st == nil:
+		s.logf(LevelWarn, "[%s] indexing status could not be read; assuming the ended attempt's state and clearing it before the retry", indexable)
+	case st.Indexing:
+		s.logf(LevelWarn, "[%s] the platform still reports an index in progress (%s). This supervisor owns the only indexer, so that record belongs to the attempt that just ended — clearing it.",
+			indexable, recoveryPosition(st))
+	case !lockReported:
+		return // idle and nothing refused us: a plain retry is enough
+	}
+	if ctx.Err() != nil || s.stopRequested() {
+		return
+	}
+	s.setStatusNote("clearing the ended attempt's index lock")
+	if res := s.client.ClearIndexLock(ctx); !res.Succeeded() {
+		s.logf(LevelWarn, "[%s] delete-transient was not confirmed (%s) — retrying anyway", indexable, strings.Join(res.DescribeFailure(), "; "))
+	}
+	if after := s.recoveryStatus(ctx); after != nil && !after.Indexing {
+		s.logf(LevelInfo, "[%s] the platform now reports idle", indexable)
+		return
+	}
+	if ctx.Err() != nil || s.stopRequested() {
+		return
+	}
+	// delete-transient does not remove ep_index_meta on every ElasticPress
+	// version, and that record alone keeps the status reporting in-progress.
+	s.logf(LevelInfo, "[%s] sync record still present after delete-transient — clearing ep_index_meta and its caches", indexable)
+	res := s.client.ClearSyncRecordGuarded(ctx, func(ctx context.Context) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if s.stopRequested() {
+			return context.Canceled
+		}
+		return nil
+	})
+	if res.Failed() {
+		s.logf(LevelWarn, "[%s] option/cache cleanup did not finish (%s) — retrying anyway", indexable, strings.Join(res.DescribeFailure(), "; "))
+	}
 }
 
 func (s *Supervisor) recoveryStatus(ctx context.Context) *vipsearch.IndexingStatus {
@@ -242,6 +309,12 @@ func (s *Supervisor) retryVersionUnchanged(ctx context.Context, indexable string
 	if ctx.Err() != nil || s.stopRequested() {
 		return false
 	}
+	if len(rows) == 0 && s.soleIndexer() {
+		// An unreadable list is a CLI hiccup, not a deleted version. Only a
+		// list we could actually read is evidence about v%d.
+		s.logf(LevelWarn, "[%s] registered versions could not be read; retrying into v%d without re-verifying it", indexable, version)
+		return true
+	}
 	for _, row := range rows {
 		if row.Number != version {
 			continue
@@ -265,6 +338,18 @@ func (s *Supervisor) retryReadyNow(ctx context.Context, indexable string, versio
 		return false
 	}
 	st := s.recoveryStatus(ctx)
+	if s.soleIndexer() {
+		if ctx.Err() != nil || s.stopRequested() {
+			return false
+		}
+		if st == nil {
+			s.logf(LevelWarn, "[%s] indexing status unknown immediately before the retry; starting anyway", indexable)
+		} else if st.Indexing {
+			s.logf(LevelWarn, "[%s] the platform still reports indexing immediately before the retry (%s); it can only be the ended attempt's record, so starting anyway",
+				indexable, recoveryPosition(st))
+		}
+		return true
+	}
 	if st == nil || st.Indexing {
 		s.blockRecovery(indexable, "platform is no longer confirmed idle immediately before retry")
 		return false

@@ -181,8 +181,15 @@ func (s *Supervisor) Run(ctx context.Context) {
 	s.logf(LevelInfo, "===== supervisor start (target: %s, phases: %s, strategy: %s) =====",
 		s.cfg.Target.Label(), strings.Join(s.cfg.Indexables, ", "), s.cfg.Strategy)
 	s.notifyChange("Run started", "Starting "+strings.Join(s.cfg.Indexables, ", ")+" ("+s.cfg.Strategy.String()+").", 3, "arrow_forward")
-	if s.cfg.AggressiveRecovery {
+	if s.cfg.SharedIndexer {
+		s.logf(LevelInfo, "shared-environment mode: a remote index that still reports in-progress will block retries instead of being cleared")
+	} else {
+		s.logf(LevelInfo, "sole-indexer mode: leftover \"an index is already occurring\" state is treated as this run's own debris and cleared before every retry")
+	}
+	if s.cfg.AggressiveRecovery && s.cfg.SharedIndexer {
 		s.logf(LevelWarn, "AGGRESSIVE stale-lock recovery enabled: unchanged CLI state may be cleared even though worker death cannot be proven")
+	} else if s.cfg.AggressiveRecovery {
+		s.logf(LevelInfo, "aggressive stale-lock recovery has no effect outside a shared environment — sole-indexer mode already clears leftover state")
 	}
 
 	if problems := s.preflight(ctx); len(problems) > 0 {
@@ -375,6 +382,14 @@ func (s *Supervisor) runPhase(ctx context.Context, indexable string) bool {
 					indexable, noProgress, outcome.logPath)
 				return false
 			}
+			backoff = min(backoff*2, s.cfg.BackoffMax)
+		} else if s.soleIndexer() {
+			// A lock refusal is not a failed attempt and must not burn the
+			// no-progress budget, but escalate the wait anyway: a lock that
+			// needs clearing twice in a row deserves a longer look, not a
+			// 5s hammer that floods the audit log with delete-transient calls.
+			// Shared-environment recovery already pays a 30s observation per
+			// refusal, so only the sole-indexer path needs this.
 			backoff = min(backoff*2, s.cfg.BackoffMax)
 		}
 

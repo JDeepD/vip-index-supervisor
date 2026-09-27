@@ -15,6 +15,10 @@ func TestAggressiveRecoveryIsExplicitAndVisible(t *testing.T) {
 	}
 	s := newAdvancedScreen(sess)
 	s.form.fields[advAggressiveRecovery].on = true
+	if s.apply() {
+		t.Fatal("aggressive recovery allowed without declaring a shared environment")
+	}
+	s.form.fields[advSharedIndexer].on = true
 	if !strings.Contains(s.View(), "LIVE worker") {
 		t.Fatal("risk not displayed beside opt-in")
 	}
@@ -44,8 +48,15 @@ func TestAggressiveRecoveryIsExplicitAndVisible(t *testing.T) {
 
 func TestSavedAggressiveRecoveryWarnsBeforeResume(t *testing.T) {
 	s := newRecoveryScreen(newSession(), t.TempDir(), "unused")
-	s.run.Config = supervise.Config{AggressiveRecovery: true}
+	s.run.Config = supervise.Config{SharedIndexer: true, AggressiveRecovery: true}
 	if !strings.Contains(s.resumePrompt(), "Resuming preserves this setting") {
 		t.Fatal("saved aggressive setting silently reused")
+	}
+	if !strings.Contains(s.resumePrompt(), "SHARED") {
+		t.Fatal("saved shared-environment setting is not shown before resume")
+	}
+	s.run.Config = supervise.Config{}
+	if !strings.Contains(s.resumePrompt(), "owns the only indexer") {
+		t.Fatal("sole-indexer resume does not say how leftovers are handled")
 	}
 }

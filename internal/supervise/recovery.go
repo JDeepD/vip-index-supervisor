@@ -56,7 +56,7 @@ func InspectRecovery(ctx context.Context, r RunRecord, client RecoveryClient) Re
 	if held {
 		report.Reasons = append(report.Reasons, "A local supervisor still holds the state directory. Wait for it to finish.")
 	}
-	return finalizeRecovery(report)
+	return finalizeRecovery(report, r.Config.SharedIndexer)
 }
 
 // Runtime calls this while already holding the local state lock. Every read
@@ -65,7 +65,7 @@ func inspectRecovery(ctx context.Context, r RunRecord, client RecoveryClient) Re
 	report := RecoveryReport{CheckedAt: time.Now(), Versions: make(map[string][]vipsearch.IndexVersion), Pins: make(map[string]int)}
 	if err := r.Validate(); err != nil {
 		report.Reasons = append(report.Reasons, err.Error())
-		return finalizeRecovery(report)
+		return finalizeRecovery(report, r.Config.SharedIndexer)
 	}
 	if r.Outcome == "completed" {
 		report.Reasons = append(report.Reasons, "This run already completed; there is nothing to resume.")
@@ -96,7 +96,7 @@ func inspectRecovery(ctx context.Context, r RunRecord, client RecoveryClient) Re
 	report.Remote = client.Status(ctx)
 	if report.Remote == nil {
 		report.Reasons = append(report.Reasons, "Remote indexing state is unknown. Check connectivity/authentication and refresh; do not clear the lock.")
-	} else if report.Remote.Indexing {
+	} else if report.Remote.Indexing && r.Config.SharedIndexer {
 		report.Reasons = append(report.Reasons, "The platform reports an active indexer. Wait and inspect status; inactivity alone does not prove a stale lock.")
 	}
 	remaining := 0
@@ -156,17 +156,23 @@ func inspectRecovery(ctx context.Context, r RunRecord, client RecoveryClient) Re
 	if ctx.Err() != nil {
 		report.Reasons = append(report.Reasons, "Recovery checks did not finish; refresh before resuming.")
 	}
-	return finalizeRecovery(report)
+	return finalizeRecovery(report, r.Config.SharedIndexer)
 }
 
-func finalizeRecovery(report RecoveryReport) RecoveryReport {
+func finalizeRecovery(report RecoveryReport, shared bool) RecoveryReport {
 	report.CanResume = len(report.Reasons) == 0
 	report.Verdict = "Needs investigation — automatic resume is blocked"
 	if report.CanResume {
 		report.Verdict = "Ready to resume the saved run (remote currently idle)"
 	}
 	if report.Remote != nil && report.Remote.Indexing {
+		// Only a shared environment can have somebody else's worker in it. For
+		// a sole indexer this record is the interrupted run's own leftover, and
+		// the resume clears it.
 		report.Verdict = "Another worker may still be running — wait"
+		if !shared && report.CanResume {
+			report.Verdict = "Ready to resume — the remote in-progress record is this run's own leftover and will be cleared"
+		}
 	}
 	return report
 }
